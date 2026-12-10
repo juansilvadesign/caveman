@@ -22,7 +22,9 @@ import (
 	"github.com/JuliusBrussee/caveman/proxy/internal/nativeruntime"
 	"github.com/JuliusBrussee/caveman/proxy/internal/translate"
 	"github.com/JuliusBrussee/caveman/proxy/providers"
+	"github.com/JuliusBrussee/caveman/proxy/providers/anthropic"
 	"github.com/JuliusBrussee/caveman/proxy/providers/bedrock"
+	"github.com/JuliusBrussee/caveman/proxy/providers/gemini"
 	"github.com/JuliusBrussee/caveman/proxy/providers/openaicompat"
 	"github.com/JuliusBrussee/caveman/shared/platform/cacheguard"
 	"github.com/JuliusBrussee/caveman/shared/platform/catalog"
@@ -61,6 +63,9 @@ func (s *Server) doUpstream(ctx context.Context, build func() (*http.Request, er
 			return nil, err
 		}
 		if attempt >= 2 || ctx.Err() != nil || !connectionSetupFailure(err) {
+			if ctx.Err() == nil && isDeadUpstreamConnError(err) {
+				s.httpClient.CloseIdleConnections()
+			}
 			return nil, err
 		}
 		if s.logger != nil {
@@ -108,18 +113,34 @@ func connectionSetupFailure(err error) bool {
 	return opErr.Op == "dial" || opErr.Op == "proxyconnect"
 }
 
+// isDeadUpstreamConnError reports errors that indicate a pooled upstream
+// connection died silently (network timeout or lost HTTP/2 ping), so sibling
+// idle connections bound to the same dead network path can be dropped (#1543).
+func isDeadUpstreamConnError(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return strings.Contains(err.Error(), "http2: client connection lost")
+}
+
+func isResponsesWebSocketUpgrade(r *http.Request) bool {
+	return r.Method == http.MethodGet &&
+		r.URL.RawPath == "" &&
+		strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+		hasUpgradeToken(r.Header)
+}
+
 func isOpenCodeChatGPTSubscription(r *http.Request) bool {
-
-	return r.Method == http.MethodPost &&
-		r.URL.Path == "/openai/v1/responses" &&
+	return (r.Method == http.MethodPost || isResponsesWebSocketUpgrade(r)) &&
+		(r.URL.Path == "/openai/v1/responses" || r.URL.Path == "/v1/responses") &&
 		r.Header.Get("x-cave-agent") == "opencode" &&
-		r.Header.Get("ChatGPT-Account-ID") != ""
-
+		strings.TrimSpace(r.Header.Get("ChatGPT-Account-ID")) != ""
 }
 
 func isPiChatGPTSubscription(r *http.Request, verifiedAgentPath bool) bool {
 	return verifiedAgentPath &&
-		r.Method == http.MethodPost &&
+		(r.Method == http.MethodPost || isResponsesWebSocketUpgrade(r)) &&
 		r.URL.Path == "/codex/responses" &&
 		r.URL.RawPath == "" &&
 		r.URL.RawQuery == "" &&
@@ -167,6 +188,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// either, so it gets the same treatment, without a provider credential.
 	if adapter := s.matchOAuthTokenAdapter(r); adapter != nil {
 		s.oauthTokenPassthrough(w, r, adapter, requestID)
+		return
+	}
+	if adapter := s.matchResponsesWebSocket(r); adapter != nil {
+		s.responsesWebSocket(w, r, adapter, requestID, rc)
 		return
 	}
 	adapter := s.matchAdapter(r)
@@ -281,6 +306,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// reshapes model-visible bytes; it is opt-in, recoverable via CCR, and disclosed.
 	transform := providers.TransformResult{Body: body, OptimizerIDs: []string{}}
 	var comp *compressionOutcome
+	var lockedRoutes []compiledRoute
 	// toolSchemaHandle is the CCR handle of the original tool catalog, set only
 	// when the tool-schema annotation strip actually rewrote it. stripFrozen
 	// says the session's harm tripwire froze a strip that would have run.
@@ -321,9 +347,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// (preserved-thinking, read 2026-10-06): it gets the session's marks, strip
 	// and drop_block, is never asked about and gets no heal retry.
 	countTokens := meta.Provider == "anthropic" && strings.HasSuffix(meta.Endpoint, "/messages/count_tokens")
-	if s.cloud != nil && strings.TrimSpace(r.Header.Get("x-cave-transforms")) != "caveman.pass-through.v1" &&
-		(reqContentEncoding == "" || strings.EqualFold(reqContentEncoding, "identity")) &&
-		(routable(meta.Provider, meta.Endpoint) || countTokens) {
+	bodyTransformable := strings.TrimSpace(r.Header.Get("x-cave-transforms")) != "caveman.pass-through.v1" &&
+		(reqContentEncoding == "" || strings.EqualFold(reqContentEncoding, "identity"))
+	if s.cloud != nil && bodyTransformable && (routable(meta.Provider, meta.Endpoint) || countTokens) {
 		// Only the provider's own API: a proxy or a self-hosted origin (Azure,
 		// OpenRouter, LiteLLM, a custom base URL) may not serve the pool.
 		upstream, uerr := adapter.ResolveUpstreamURL(r.Context(), r, providers.RouteContext{})
@@ -362,6 +388,21 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 				Models:        autoModelsFor(meta.Provider),
 			})
 		}
+	} else if run == nil && bodyTransformable && rc.Optimizers[providers.TurnEffortOptimizerID] &&
+		(routable(meta.Provider, meta.Endpoint) || countTokens) {
+		// Opt-in local cache-safe turn-effort (`CAVEMAN_TURN_EFFORT=1`): uses
+		// the exact same stateful per-message effort mark & replay engine so
+		// top-level effort stays frozen and prompt caches stay warm.
+		exact := ""
+		if evidence.SessionCorrelationBasis == "explicit_header" || evidence.SessionCorrelationBasis == "signed_marker" {
+			exact = evidence.SessionID
+		}
+		run = newRouteRun(r.Header, exact, meta.Endpoint, body)
+		run.asked, run.record = meta.Model, effectiveRuntimeMode == "record"
+		run.localTurnEffort = true
+		if countTokens {
+			run.perRequest, run.replay = true, true
+		}
 	}
 	// The cache tripwire holds this request only to prefixes accepted before
 	// its forwarding was decided: one still in flight then (a fork's raw retry,
@@ -389,10 +430,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			}(meta)
 		}
 	case "compress":
-		if s.compressor == nil {
-			break
-		}
-		lockedRoutes, compiledPlanAllowed := compiledPlanRoutes(r.Header)
+		var compiledPlanAllowed bool
+		lockedRoutes, compiledPlanAllowed = compiledPlanRoutes(r.Header)
 		if !compiledPlanAllowed {
 			break
 		}
@@ -406,73 +445,140 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		if subscriptionPassthrough {
 			break
 		}
-		serverRetrieve := authMode == AuthModePAYG && !s.recoveryViaMCP && !hasRetrieveTool(body) && serverRetrieveSupported(meta.Provider, meta.Endpoint)
-		if serverRetrieve {
-			if _, canRetrieve := s.compressor.(Retriever); !canRetrieve {
-				serverRetrieve = false
-			}
-		}
-		// The server-side retrieve tool rides only a non-streaming request, and the
-		// tools component heads the cached prefix. A stream on this path goes out
-		// raw, and a conversation is held to the form its longest lineage was
-		// cached in (raw_pin.go): once a turn of it streamed, it stays raw. A
-		// stream after compressed turns is the one bust this path cannot avoid.
-		serverRetrieveAllowed := serverRetrieve && !meta.Stream && !s.heldRawByStream(adapter, meta, body)
-		// Marker-only compression needs a recovery path the caller can actually reach.
-		// PAYG keeps its pre-existing MCP-recovery rule; subscription and OAuth go
-		// exclusively through the live-zone predicate above (which itself requires MCP
-		// recovery), so neither can ever compress with no way back to the elided bytes.
-		markerOnlyAllowed := (s.mcpRecoveryAvailable(body) && authMode != AuthModeOAuth && authMode != AuthModeSubscription) || nonPAYGLiveZone
-		// A stream carrying the caveman MCP tool compresses on the marker path,
-		// so it did not go out raw for being a stream.
-		streamRaw = serverRetrieve && meta.Stream && s.prefixCache != nil && !markerOnlyAllowed
-		if (markerOnlyAllowed || serverRetrieveAllowed) && s.rawPinned(adapter, meta, body) {
-			// The provider accepted this conversation only raw once (see
-			// raw_pin.go): what it cached is the original bytes, so everything
-			// that extends it goes out exactly as the client sent it.
-			break
-		}
-		if markerOnlyAllowed || serverRetrieveAllowed {
-			// Substitution is never gated: a block the provider cached in replaced
-			// form is re-sent replaced whatever this request's epoch says, because
-			// forwarding the original there busts the prefix at that block. A
-			// declared framework epoch may veto only NEW compression. An allowed
-			// request is a compression candidate whether or not anything shrinks —
-			// the eligibility denominator counts candidates, not wins.
-			allowNew := s.cacheEpochAllows(r, adapter, meta, body, evidence.SessionID)
-			compressionEligible = allowNew
-			comp = s.rewriteRequest(adapter, body, meta, &transform, requestID, lockedRoutes, allowNew)
-		}
-		if serverRetrieveAllowed {
-			if injected, ok := injectRetrieveTool(meta.Provider, meta.Endpoint, transform.Body); ok {
-				transform.Body = injected
-				retrieveInjected = true
-				if comp != nil {
-					comp.bookSavings = true
-				}
-			} else {
-				if comp != nil {
-					comp = nil
-					transform = providers.TransformResult{Body: body, OptimizerIDs: []string{}}
+		allowNativeTransforms := true
+		if s.compressor != nil {
+			// Anthropic message-threads omits tools on thread:continue (so injecting
+			// caveman_retrieve fails with 400) and binds server state per reply on
+			// thread:create (so server-side retrieve turns break client continuation).
+			// MCP recovery still compresses both create and continue via markers.
+			anthropicThread, _ := anthropicThreadType(body)
+			serverRetrieve := authMode == AuthModePAYG && !s.recoveryViaMCP && !hasRetrieveTool(body) && serverRetrieveSupported(meta.Provider, meta.Endpoint) && !(meta.Provider == "anthropic" && anthropicThread)
+			if serverRetrieve {
+				if _, canRetrieve := s.compressor.(Retriever); !canRetrieve {
+					serverRetrieve = false
 				}
 			}
+			// The server-side retrieve tool rides only a non-streaming request, and the
+			// tools component heads the cached prefix. A stream on this path goes out
+			// raw, and a conversation is held to the form its longest lineage was
+			// cached in (raw_pin.go): once a turn of it streamed, it stays raw. A
+			// stream after compressed turns is the one bust this path cannot avoid.
+			serverRetrieveAllowed := serverRetrieve && !meta.Stream && !s.heldRawByStream(adapter, meta, body)
+			// Marker-only compression needs a recovery path the caller can actually reach.
+			// PAYG keeps its pre-existing MCP-recovery rule; subscription and OAuth go
+			// exclusively through the live-zone predicate above (which itself requires MCP
+			// recovery), so neither can ever compress with no way back to the elided bytes.
+			markerOnlyAllowed := (s.mcpRecoveryAvailable(body) && authMode != AuthModeOAuth && authMode != AuthModeSubscription) || nonPAYGLiveZone
+			// Plain streaming requests with MCP disabled (and any request where
+			// neither MCP recovery nor server-side retrieve is permitted) stay
+			// byte-identical pass-through — never inject prompt_cache_key or
+			// cache breakpoints onto them.
+			allowNativeTransforms = markerOnlyAllowed || serverRetrieveAllowed
+			// A stream carrying the caveman MCP tool compresses on the marker path,
+			// so it did not go out raw for being a stream.
+			streamRaw = serverRetrieve && meta.Stream && s.prefixCache != nil && !markerOnlyAllowed
+			if (markerOnlyAllowed || serverRetrieveAllowed) && s.rawPinned(adapter, meta, body) {
+				// The provider accepted this conversation only raw once (see
+				// raw_pin.go): what it cached is the original bytes, so everything
+				// that extends it goes out exactly as the client sent it.
+				break
+			}
+			if markerOnlyAllowed || serverRetrieveAllowed {
+				// Substitution is never gated: a block the provider cached in replaced
+				// form is re-sent replaced whatever this request's epoch says, because
+				// forwarding the original there busts the prefix at that block. A
+				// declared framework epoch may veto only NEW compression. An allowed
+				// request is a compression candidate whether or not anything shrinks —
+				// the eligibility denominator counts candidates, not wins.
+				allowNew := s.cacheEpochAllows(r, adapter, meta, body, evidence.SessionID)
+				compressionEligible = allowNew
+				comp = s.rewriteRequest(adapter, body, meta, &transform, requestID, lockedRoutes, allowNew, evidence.SessionID)
+			}
+			if serverRetrieveAllowed {
+				if injected, ok := injectRetrieveTool(meta.Provider, meta.Endpoint, transform.Body); ok {
+					transform.Body = injected
+					retrieveInjected = true
+					if comp != nil {
+						comp.bookSavings = true
+					}
+				} else {
+					if comp != nil {
+						comp = nil
+						transform = providers.TransformResult{Body: body, OptimizerIDs: []string{}}
+					}
+				}
+			}
+			// A conversation that was raw-pinned must go out raw — never run tool
+			// catalog rewrites, native transforms, or breakpoint plans over it.
+			if s.rawPinned(adapter, meta, body) {
+				break
+			}
+			// Opt-in deterministic tool-catalog sorting prevents MCP reconnect
+			// order shuffles from busting byte 1 of the cached prefix. Runs before
+			// tool-schema strip/shrink so both paths share one canonical catalog.
+			if allowNativeTransforms {
+				applyZoneHeadCanonicalTools(&transform, meta, rc.Optimizers[providers.CanonicalToolOrderOptimizerID], lockedRoutes)
+			}
+			// The tool-schema annotation strip is its own path, not a rewritable block:
+			// the tool catalog is frozen prefix that extractRewritable deliberately
+			// never yields, and compressRequest's `!block.live` guard must keep
+			// protecting that prefix from the general rewrite loop. See
+			// stripToolSchema for the determinism invariant that makes a frozen-prefix
+			// rewrite admissible here. It runs last so its byte offsets are computed on
+			// the bytes actually going upstream, and it is skipped under a compiled
+			// Cave Build, whose transform set is locked to what evals approved. No
+			// epoch gate: a pure function of the catalog must not flip per request.
+			if len(lockedRoutes) == 0 && s.toolSchemaStripApplies(adapter, body) {
+				if !s.ledger.LeverAllowed(evidence.SessionID, leverToolSchemaStrip) {
+					stripFrozen = true // the harm tripwire's deliberate rollover (see stripToolSchema)
+				} else if stripped, handle, ok := s.stripToolSchema(transform.Body, meta, requestID); ok {
+					transform.Body = stripped
+					transform.OptimizerIDs = append(transform.OptimizerIDs, s.toolSchemaOptimizerID())
+					toolSchemaHandle = handle
+				}
+			}
 		}
-		// The tool-schema annotation strip is its own path, not a rewritable block:
-		// the tool catalog is frozen prefix that extractRewritable deliberately
-		// never yields, and compressRequest's `!block.live` guard must keep
-		// protecting that prefix from the general rewrite loop. See
-		// stripToolSchema for the determinism invariant that makes a frozen-prefix
-		// rewrite admissible here. It runs last so its byte offsets are computed on
-		// the bytes actually going upstream, and it is skipped under a compiled
-		// Cave Build, whose transform set is locked to what evals approved. No
-		// epoch gate: a pure function of the catalog must not flip per request.
-		if len(lockedRoutes) == 0 && s.toolSchemaStripApplies(adapter, body) {
-			if !s.ledger.LeverAllowed(evidence.SessionID, leverToolSchemaStrip) {
-				stripFrozen = true // the harm tripwire's deliberate rollover (see stripToolSchema)
-			} else if stripped, handle, ok := s.stripToolSchema(transform.Body, meta, requestID); ok {
-				transform.Body = stripped
-				transform.OptimizerIDs = append(transform.OptimizerIDs, toolSchemaStripOptimizerID)
-				toolSchemaHandle = handle
+		// Compose provider-native cache metadata optimizers and the cache-breakpoint
+		// planner after content compression so unmanaged PAYG callers (Anthropic,
+		// Bedrock, Vertex Claude, OpenAI, Azure, OpenAI-compatible) get BOTH input
+		// compression AND prompt-cache breakpoints/routing keys without breaking
+		// prefix stability or compiled Cave Builds.
+		if allowNativeTransforms && len(lockedRoutes) == 0 {
+			if authMode != AuthModeSubscription {
+				t, terr := adapter.ApplyProviderNativeTransforms(r.Context(), bytes.NewReader(transform.Body), meta, providers.TransformPolicy{
+					RuntimeMode: rc.RuntimeMode,
+					AuthMode:    string(authMode),
+					Optimizers:  rc.Optimizers,
+					EvalGates:   rc.EvalGates,
+				})
+				if terr != nil {
+					if s.logger != nil {
+						s.logger.Warn("transform failed; forwarding compressed bytes without provider-native metadata", "error", redact.Error(terr), "request_id", requestID)
+					}
+				} else if len(t.OptimizerIDs) > 0 {
+					transform.Body = t.Body
+					transform.OptimizerIDs = append(transform.OptimizerIDs, t.OptimizerIDs...)
+				}
+			}
+			if s.breakpointPlanAllowed(evidence.SessionID) {
+				if planned, ok := s.planBreakpoints(adapter, transform.Body, meta, authMode == AuthModePAYG); ok {
+					transform.Body = planned
+					transform.OptimizerIDs = append(transform.OptimizerIDs, breakpointPlanOptimizerID)
+					breakpointPlanned = true
+				}
+			}
+			if meta.Provider == "anthropic" && authMode == AuthModePAYG && rc.Optimizers[anthropic.SplitCacheTTLOptimizerID] {
+				if splitBody, ok := anthropic.ApplySplitStatic1hTTL(transform.Body); ok {
+					transform.Body = splitBody
+					transform.OptimizerIDs = append(transform.OptimizerIDs, anthropic.SplitCacheTTLOptimizerID)
+				}
+			}
+			if (meta.Provider == "gemini" || meta.Provider == "vertex") &&
+				(rc.Optimizers[gemini.TurnThinkingOptimizerID] || rc.Optimizers[providers.TurnEffortOptimizerID]) {
+				if stepped, ok := gemini.ApplyTurnThinkingLevel(transform.Body, meta.Model, meta.Endpoint); ok {
+					transform.Body = stepped
+					transform.OptimizerIDs = append(transform.OptimizerIDs, gemini.TurnThinkingOptimizerID)
+				}
 			}
 		}
 	case "pixel":
@@ -531,6 +637,21 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			// Cloud failed: the session's cache is on this model, not the
 			// fallback. A side request has a prefix of its own.
 			answer.Model, held = model, true
+		}
+		// An Anthropic message thread binds server-side message IDs to Anthropic's
+		// own server (never route thread:create or thread:continue to a pool target)
+		// and locks the thread fingerprint to Turn 1's model on continuation.
+		if meta.Provider == "anthropic" {
+			if hasThread, threadKind := anthropicThreadType(transform.Body); hasThread {
+				answer.Target = nil
+				if threadKind == "continue" {
+					if last != nil && last.provider == "anthropic" && last.sent != "" {
+						answer.Model = last.sent
+					} else {
+						answer.Model = ""
+					}
+				}
+			}
 		}
 		if target := answer.Target; target != nil {
 			// The bytes compression produced go, unless they lean on the
@@ -596,7 +717,24 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		evidence.route = answer
 	} else if run != nil {
 		transform.Body = nativeHistory(meta.Provider, meta.Endpoint, transform.Body)
-		transform.Body = s.applyEffort(run, meta.Provider, meta.Endpoint, meta.Model, transform.Body, RouteAnswer{Outcome: "off"})
+		if !countTokens && rc.Optimizers[providers.TurnEffortOptimizerID] &&
+			effectiveRuntimeMode == "compress" && len(lockedRoutes) == 0 && !s.rawPinned(adapter, meta, body) {
+			run.localTurnEffort = true
+			run.key = localTurnEffortSessionKey(run, adapter, meta, transform.Body)
+			answer, active := planLocalTurnEffort(meta.Provider, meta.Endpoint, meta.Model, transform.Body)
+			out := s.applyEffort(run, meta.Provider, meta.Endpoint, meta.Model, transform.Body, answer)
+			if !bytes.Equal(out, transform.Body) {
+				transform.Body = out
+				if active && run.marked {
+					transform.OptimizerIDs = append(transform.OptimizerIDs, providers.TurnEffortOptimizerID)
+				}
+			}
+		} else {
+			if countTokens && run.localTurnEffort {
+				run.key = localTurnEffortSessionKey(run, adapter, meta, transform.Body)
+			}
+			transform.Body = s.applyEffort(run, meta.Provider, meta.Endpoint, meta.Model, transform.Body, RouteAnswer{Outcome: "off"})
+		}
 	} else if strings.TrimSpace(r.Header.Get("x-cave-transforms")) != "caveman.pass-through.v1" {
 		// Every other request to Anthropic's or OpenAI's own API too (encoded,
 		// subscription, routing off), and every chat request whatever its
@@ -651,6 +789,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if run != nil && run.dropBlocks {
 		upstreamHeaders = withBeta(upstreamHeaders, bindingBeta)
+	}
+	if slices.Contains(transform.OptimizerIDs, "anthropic-clear-thinking") {
+		upstreamHeaders = withBeta(upstreamHeaders, "context-management-2025-06-27")
 	}
 	healHeaders := upstreamHeaders // the marks heal carries no marks, so no per-message beta
 	if run != nil && run.marked && !run.wire.responses {
@@ -747,7 +888,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 					}
 				case kind == healMarks:
 					run.marked = false
-					s.routes.latch(run.key, meta.Model) // top-level effort served where the marks were not
+					if run.localTurnEffort {
+						transform.OptimizerIDs = removeOptimizerID(transform.OptimizerIDs, providers.TurnEffortOptimizerID)
+					}
+					s.routes.latch(run.key, meta.Model) // top-level effort (or unmarked original for local turn-effort) served where marks were not
 				case run.perRequest:
 				default:
 					s.routes.healed(run.key, kind == healDropBlock, agent, from)
@@ -892,13 +1036,12 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// stream; estimateWG is joined before every record() that reads the cause.
 	if resp.StatusCode < 400 && effectiveRuntimeMode == rc.RuntimeMode {
 		estimateWG.Add(1)
-		go func(meta providers.RequestMetadata, accepted []byte, rawRetried bool, sessionID string) {
+		go func(meta providers.RequestMetadata, accepted []byte, rawRetried bool, comp *compressionOutcome, sessionID string) {
 			defer estimateWG.Done()
-			cacheBustCause = s.observeCachedPrefix(adapter, meta, body, accepted, acceptance{
-				rawRetry: rawRetried, streamRaw: streamRaw && !rawRetried, stripFrozen: stripFrozen,
-				sent: sentSeq, session: sessionID, requestID: requestID,
-			})
-		}(meta, transform.Body, rawRetried, evidence.SessionID)
+			cacheBustCause = s.observeCachedPrefix(adapter, meta, body, accepted, buildAcceptance(
+				rawRetried, streamRaw, stripFrozen, comp, sentSeq, sessionID, requestID,
+			))
+		}(meta, transform.Body, rawRetried, comp, evidence.SessionID)
 	}
 	var retrieveCalls []providers.UsageObservation
 	var retrieved bool
@@ -990,7 +1133,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	// handle of the exact original catalog. It carries no token figure — the strip
 	// claims no saving here; the replay grid prices it.
 	if toolSchemaHandle != "" {
-		w.Header().Set("x-caveman-toolschema-strip", toolSchemaStripMode)
+		w.Header().Set("x-caveman-toolschema-strip", s.toolSchemaStrip)
 		w.Header().Set("x-caveman-toolschema-recovery-handle", toolSchemaHandle)
 	}
 	// per-request disclosure of the harm tripwire: which levers this session has
@@ -1063,11 +1206,13 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		s.warmer.backoff(credentialKey(upstreamHeaders), backoffUntil(s.warmer.clock.Now(), resp.Header, authMode))
 	}
 	if warmArm {
+		toolStopSeen := toolStopped.seen || strings.EqualFold(finalUsage.StopReason, "tool_use")
+		encodedUnclassified := encoding != "" && !strings.EqualFold(encoding, "identity") && finalUsage.StopReason == ""
 		s.armCacheWarm(r, warmAnswer{
 			key: warmKey, subagent: warmParent != "", start: warmStart,
 			ok:      resp.StatusCode < 300 && errCode == "" && len(retrieveCalls) == 0,
 			adapter: adapter, meta: meta, authMode: authMode, upstream: upstreamURL, header: upstreamHeaders, body: transform.Body,
-			usage: finalUsage, tool: toolStopped.seen, encoded: encoding != "" && !strings.EqualFold(encoding, "identity"),
+			usage: finalUsage, tool: toolStopSeen, encoded: encodedUnclassified,
 			mode: effectiveRuntimeMode, label: rc.Label, agent: rc.AgentSlug, session: evidence.SessionID, basis: evidence.SessionCorrelationBasis,
 		})
 	}
@@ -1430,18 +1575,28 @@ func (s *Server) estimateRequest(adapter providers.Adapter, body []byte, meta pr
 	if !ok {
 		return nil
 	}
-	segments, _, ok := adapter.ExtractCompressible(body, meta)
-	if !ok || len(segments) == 0 {
+	blocks, _, ok := s.extractRewritable(adapter, body, meta, true)
+	if !ok || len(blocks) == 0 {
 		return nil
 	}
-	query := extractCompressionQuery(meta.Provider, meta.Endpoint, body)
+	query, richQuery := extractRichCompressionQuery(meta.Provider, meta.Endpoint, body)
+	blockQueries := extractBlockCompressionQueries(meta.Provider, meta.Endpoint, body, blocks, query, richQuery)
+	richEst, richAware := s.compressor.(RichQueryAwareEstimator)
 	queryEst, queryAware := s.compressor.(QueryAwareEstimator)
 	var before, after int
-	for _, seg := range segments {
-		cp := append([]byte(nil), seg...) // never let the estimator alias forwarded bytes
+	for i, blk := range blocks {
+		if !blk.live {
+			continue
+		}
+		bQuery, bRich := blockQueries[i].userQuery, blockQueries[i].richQuery
+		cp := append([]byte(nil), blk.content...) // never let the estimator alias forwarded bytes
 		_, tb, ta := s.safeEngineCall("estimate", "", func() ([]byte, int, int) {
-			if queryAware && query != "" {
-				b, a := queryEst.EstimateSegmentQuery(cp, query)
+			if richAware && blk.kind == "tool_result" && (bQuery != "" || bRich != "") {
+				b, a := richEst.EstimateSegmentRichQuery(cp, bQuery, bRich)
+				return nil, b, a
+			}
+			if queryAware && bQuery != "" {
+				b, a := queryEst.EstimateSegmentQuery(cp, bQuery)
 				return nil, b, a
 			}
 			b, a := est.EstimateSegment(cp)
@@ -1506,6 +1661,9 @@ type compressionOutcome struct {
 	// cannot see the agent's off-proxy retrieves, so it stays false (handle and ratio
 	// are still disclosed as telemetry, but no dollar saving is claimed).
 	bookSavings bool
+	// epochCompacted is true on the single turn where aged tool_result epoch
+	// compaction intentionally froze a new compacted prefix epoch.
+	epochCompacted bool
 }
 
 // recoveryHandles returns the per-block CCR handles, nil-safe so a caller that
@@ -1538,23 +1696,27 @@ func (s *Server) extractRewritable(
 	meta providers.RequestMetadata,
 	requireSemantics bool,
 ) ([]rewritableBlock, func([][]byte) ([]byte, error), bool) {
-	if s.prefixCache != nil || requireSemantics {
-		if stabilizer, ok := adapter.(PrefixStabilizer); ok {
-			raw, reassemble, ok := stabilizer.ExtractStabilizable(body, meta)
-			if !ok || len(raw) == 0 {
-				return nil, nil, false
-			}
-			blocks := make([]rewritableBlock, len(raw))
-			for i, b := range raw {
-				blocks[i] = rewritableBlock{
-					content: b.Content,
-					live:    b.Live,
-					kind:    b.Kind,
-					id:      b.ID,
-				}
-			}
-			return blocks, reassemble, true
+	// Always prefer PrefixStabilizer when the adapter implements it so block.kind
+	// ("tool_result" vs "history") is populated even without a prefix cache; when
+	// s.prefixCache is nil, rewriteRequest still leaves frozen blocks untouched.
+	if stabilizer, ok := adapter.(PrefixStabilizer); ok {
+		raw, reassemble, ok := stabilizer.ExtractStabilizable(body, meta)
+		if !ok || len(raw) == 0 {
+			return nil, nil, false
 		}
+		blocks := make([]rewritableBlock, len(raw))
+		for i, b := range raw {
+			blocks[i] = rewritableBlock{
+				content: b.Content,
+				live:    b.Live,
+				kind:    b.Kind,
+				id:      b.ID,
+			}
+		}
+		return blocks, reassemble, true
+	}
+	if requireSemantics {
+		return nil, nil, false
 	}
 	segments, reassemble, ok := adapter.ExtractCompressible(body, meta)
 	if !ok || len(segments) == 0 {
@@ -1588,7 +1750,7 @@ func (s *Server) compressRequest(
 	requestID string,
 	lockedRoutes []compiledRoute,
 ) *compressionOutcome {
-	return s.rewriteRequest(adapter, body, meta, transform, requestID, lockedRoutes, true)
+	return s.rewriteRequest(adapter, body, meta, transform, requestID, lockedRoutes, true, "")
 }
 
 // rewriteRequest is compressRequest with the new-compression veto exposed:
@@ -1602,11 +1764,13 @@ func (s *Server) rewriteRequest(
 	requestID string,
 	lockedRoutes []compiledRoute,
 	allowNew bool,
+	sessionID string,
 ) *compressionOutcome {
 	if s.compressor == nil {
 		return nil
 	}
-	blocks, reassemble, ok := s.extractRewritable(adapter, body, meta, len(lockedRoutes) > 0)
+	richComp, richAware := s.compressor.(RichQueryAwareCompressor)
+	blocks, reassemble, ok := s.extractRewritable(adapter, body, meta, len(lockedRoutes) > 0 || richAware)
 	if !ok {
 		return nil
 	}
@@ -1641,8 +1805,39 @@ func (s *Server) rewriteRequest(
 		before, after int
 	}
 	var fresh []freshBlock
-	query := extractCompressionQuery(meta.Provider, meta.Endpoint, body)
+	freshSet := make(map[int]bool)
+	dedupApplied := false
+	deltaApplied := false
+	seenToolBlocks := make(map[[32]byte]int, len(blocks))
+	seenToolQuery := make(map[[32]byte]string, len(blocks))
+	seenToolReplaced := make(map[[32]byte]bool, len(blocks))
+	deltaIdx := newCrossTurnDeltaIndex()
+	blockDigests := make([][32]byte, len(blocks))
+	blockEpochFrozen := make([]bool, len(blocks))
+
+	var (
+		epochConvKey     string
+		epochEcon        providerEpochEconomics
+		epochTTLExpired  bool
+		epochTurnCount   int
+		epochLastCompact int
+		epochFrozen      map[[32]byte]compactedEpochEntry
+		epochApplied     bool
+		epochPending     map[[32]byte]compactedEpochEntry
+	)
+	if s.epoch != nil && len(lockedRoutes) == 0 && s.prefixCache != nil {
+		epochConvKey = epochConversationKey(sessionID, meta.Provider, meta.Model, blocks)
+		epochEcon = epochEconomicsFor(meta.Provider, meta.Model, body)
+		epochTTLExpired, epochTurnCount, epochLastCompact, _, epochFrozen = s.epoch.beginTurn(epochConvKey, epochEcon)
+	}
+
+	query, richQuery := extractRichCompressionQuery(meta.Provider, meta.Endpoint, body)
+	blockQueries := extractBlockCompressionQueries(meta.Provider, meta.Endpoint, body, blocks, query, richQuery)
 	queryComp, queryAware := s.compressor.(QueryAwareCompressor)
+	var toolResultScopeSuffix string
+	if scoped, ok := s.compressor.(CacheScopeQualifier); ok {
+		toolResultScopeSuffix = scoped.ToolResultCacheScope()
+	}
 	activeRoutes := make([]bool, len(lockedRoutes))
 	use := func(i int, replacement []byte, handle string) {
 		replacements[i] = replacement
@@ -1669,21 +1864,94 @@ func (s *Server) rewriteRequest(
 		if len(lockedRoutes) > 0 && routeByBlock[i] < 0 {
 			continue // unmatched frozen history is never rewritten under this lock.
 		}
-		// The strip's version is part of the scope: it moves the tool catalog at the
-		// head of the same provider prefix these replacements live under, so changing
-		// it must retire the old entries rather than mix two prefix generations. The
-		// suffix is empty while the lever is off, leaving every existing key untouched.
+		var origDigest [32]byte
+		if len(lockedRoutes) == 0 && (block.kind == "tool_result" || block.kind == "tool_use_input") {
+			origDigest = sha256.Sum256(block.content)
+			blockDigests[i] = origDigest
+			// Replay aged blocks already frozen into a prior compacted epoch
+			// byte-identically so every turn extends the compacted prefix (0 bust).
+			if entry, ok := epochFrozen[origDigest]; ok {
+				use(i, entry.replacement, entry.handle)
+				blockEpochFrozen[i] = true
+				continue
+			}
+			// Aged Write/Edit tool_use.input blocks are never birth-compressed.
+			if block.kind == "tool_use_input" {
+				continue
+			}
+		}
+		bQuery, bRich := blockQueries[i].userQuery, blockQueries[i].richQuery
+		// Scope tool_result replacement cache keys by active trim_level AND the
+		// block's chronologically-local query digest so:
+		//  1. Frozen blocks always resolve the exact same scope across turns (0 cache bust).
+		//  2. Different sessions / questions never replay another query's trim-2 cut.
+		//  3. Exhaustive review queries never hit a prior narrow-query cut.
 		cacheScope := "unlocked" + s.toolSchemaCacheScope()
+		if len(lockedRoutes) == 0 && block.kind == "tool_result" && toolResultScopeSuffix != "" {
+			cacheScope += toolResultScopeSuffix + queryScopeDigest(bQuery, bRich)
+		}
 		if len(lockedRoutes) > 0 {
 			route := lockedRoutes[routeByBlock[i]]
 			cacheScope = "locked:" + route.SegmentKind + ":" + route.SegmentID + ":" + route.TransformID + s.toolSchemaCacheScope()
+		}
+		// Live-zone duplicate-read collapsing (dedup.go): when a large tool_result
+		// repeats byte-for-byte in the SAME conversation, route its 2nd+ occurrence
+		// through a separate deterministic scope (`|dup`) so:
+		//   1. The 1st occurrence keeps its exact cached-prefix bytes (0 cache bust).
+		//   2. The 2nd+ occurrence collapses to a tiny CCR-backed stub on its live
+		//      turn AND re-substitutes that exact stub once frozen (0 cache bust).
+		//   3. If compaction drops the 1st occurrence, the surviving copy becomes
+		//      occurrence 0 and renders its real content (no dangling pointer).
+		//   4. If the 1st occurrence was query-trimmed under a different question,
+		//      do not collapse a re-read under a new question to a stub pointing
+		//      at the earlier trimmed excerpt.
+		isDupToolBlock := false
+		var dupTrailingReminder []byte
+		var dedupDigest [32]byte
+		hasDedupDigest := false
+		if len(lockedRoutes) == 0 {
+			if digest, reminder, ok := dedupBlockInfo(block); ok {
+				dedupDigest = digest
+				hasDedupDigest = true
+				if seenToolBlocks[digest] > 0 {
+					sameQueryOrRaw := !seenToolReplaced[digest] || seenToolQuery[digest] == bQuery
+					if sameQueryOrRaw {
+						isDupToolBlock = true
+						dupTrailingReminder = reminder
+						cacheScope += "|dup"
+					}
+				} else {
+					seenToolQuery[digest] = bQuery
+				}
+				seenToolBlocks[digest]++
+			}
+		}
+		// Cross-turn verbatim shingle delta (delta.go): for non-duplicate, non-code
+		// tool_result blocks, scope by active matched source block digests so repeated
+		// runs elide cleanly in this conversation and never dangle elsewhere.
+		var deltaCandidate []byte
+		deltaOK := false
+		if len(lockedRoutes) == 0 && block.kind == "tool_result" && !isDupToolBlock {
+			if cand, sig, ok := deltaIdx.elideRepeatedRuns(block.content); ok {
+				deltaCandidate = cand
+				deltaOK = true
+				cacheScope += "|delta:" + sig
+			}
 		}
 		if s.prefixCache != nil {
 			if stored, handle, hit := s.prefixCache.LookupReplacement(cacheScope, block.content); hit {
 				// The first decision wins: replaced bytes are re-sent exactly, and a
 				// block that went out raw stays raw in every conversation.
+				wire := block.content
 				if handle != RawDecisionHandle {
 					use(i, stored, handle)
+					wire = stored
+					if hasDedupDigest && seenToolBlocks[dedupDigest] == 1 {
+						seenToolReplaced[dedupDigest] = true
+					}
+				}
+				if len(lockedRoutes) == 0 && block.kind == "tool_result" && !isDupToolBlock {
+					deltaIdx.addBlock(wire, origDigest)
 				}
 				continue
 			}
@@ -1693,6 +1961,13 @@ func (s *Server) rewriteRequest(
 		// on bytes other conversations hold replaced. Record it now if we can.
 		if s.unpersistedRaw.has(cacheScope, block.content) {
 			keepRaw(i, cacheScope)
+			if len(lockedRoutes) == 0 && block.kind == "tool_result" && !isDupToolBlock {
+				wire := block.content
+				if len(replacements[i]) > 0 {
+					wire = replacements[i]
+				}
+				deltaIdx.addBlock(wire, origDigest)
+			}
 			continue
 		}
 		// Undecided. A frozen block nobody sent replaced (a --resume history built
@@ -1700,10 +1975,40 @@ func (s *Server) rewriteRequest(
 		// compress both go out raw now, which makes raw their first decision.
 		if !block.live || !allowNew {
 			keepRaw(i, cacheScope)
+			if len(lockedRoutes) == 0 && block.kind == "tool_result" && !isDupToolBlock {
+				wire := block.content
+				if len(replacements[i]) > 0 {
+					wire = replacements[i]
+				}
+				deltaIdx.addBlock(wire, origDigest)
+			}
 			continue
 		}
 		if len(lockedRoutes) > 0 && routeByBlock[i] < 0 {
 			continue
+		}
+		if isDupToolBlock {
+			handle, err := s.compressor.StoreOriginal(block.content)
+			if err != nil || handle == "" {
+				keepRaw(i, cacheScope)
+				continue
+			}
+			stub := buildDuplicateStub(len(block.content), handle, dupTrailingReminder)
+			tb := countBlockTokens(block.content)
+			ta := countBlockTokens(stub)
+			if len(stub) >= len(block.content) || ta >= tb {
+				keepRaw(i, cacheScope)
+				continue
+			}
+			replacements[i] = stub
+			fresh = append(fresh, freshBlock{i: i, scope: cacheScope, handle: handle, before: tb, after: ta})
+			freshSet[i] = true
+			dedupApplied = true
+			continue
+		}
+		inputBytes := block.content
+		if deltaOK {
+			inputBytes = deltaCandidate
 		}
 		out, tb, ta := s.safeEngineCall("compress", requestID, func() ([]byte, int, int) {
 			if len(lockedRoutes) > 0 {
@@ -1711,30 +2016,177 @@ func (s *Server) rewriteRequest(
 				typed := s.compressor.(TypedCompressor)
 				return typed.CompressSegmentType(block.content, route.ContentType)
 			}
-			if queryAware && query != "" {
-				return queryComp.CompressSegmentQuery(block.content, query)
+			// Only tool_result blocks are eligible for trim-2 contextual line pruning;
+			// ordinary human text blocks (kind="history" / "") stay strictly on the
+			// structural path so user prompts are never rewritten by trim-2. Skip
+			// trim-2 when cross-turn delta already elided multi-line runs so delta
+			// omission markers are never miscounted as 1 line inside trim-2 markers.
+			if richAware && block.kind == "tool_result" && !deltaOK && (bQuery != "" || bRich != "") {
+				return richComp.CompressSegmentRichQuery(inputBytes, bQuery, bRich)
 			}
-			return s.compressor.CompressSegment(block.content)
+			if queryAware && bQuery != "" {
+				return queryComp.CompressSegmentQuery(inputBytes, bQuery)
+			}
+			return s.compressor.CompressSegment(inputBytes)
 		})
-		if out == nil || tb <= 0 || ta >= tb {
+		chosen := out
+		if chosen == nil || tb <= 0 || ta >= tb {
+			if deltaOK {
+				chosen = deltaCandidate
+			} else {
+				keepRaw(i, cacheScope)
+				if len(lockedRoutes) == 0 && block.kind == "tool_result" {
+					wire := block.content
+					if len(replacements[i]) > 0 {
+						wire = replacements[i]
+					}
+					deltaIdx.addBlock(wire, origDigest)
+				}
+				continue
+			}
+		}
+		origTok := tb
+		candTok := ta
+		if deltaOK {
+			origTok = 0
+			candTok = 0
+		}
+		marked, handle, beforeTok, afterTok, err, committed := commitLiveMutation(s.compressor, block.content, chosen, origTok, candTok)
+		if !committed {
+			if err != nil && s.logger != nil {
+				s.logger.Warn("compress recovery store failed for block; keeping block original", "error", redact.Error(err), "request_id", requestID)
+			} else if err == nil && handle == "" && origTok > 0 && candTok < origTok && s.logger != nil {
+				s.logger.Warn("compress recovery store returned empty handle; keeping block original", "request_id", requestID)
+			}
 			keepRaw(i, cacheScope)
+			if len(lockedRoutes) == 0 && block.kind == "tool_result" {
+				deltaIdx.addBlock(block.content, origDigest)
+			}
 			continue
 		}
-		handle, err := s.compressor.StoreOriginal(block.content)
-		if err != nil || handle == "" {
-			if s.logger != nil {
-				if err != nil {
-					s.logger.Warn("compress recovery store failed for block; keeping block original", "error", redact.Error(err), "request_id", requestID)
-				} else {
-					s.logger.Warn("compress recovery store returned empty handle; keeping block original", "request_id", requestID)
+		replacements[i] = marked
+		if hasDedupDigest && seenToolBlocks[dedupDigest] == 1 {
+			seenToolReplaced[dedupDigest] = true
+		}
+		fresh = append(fresh, freshBlock{i: i, scope: cacheScope, handle: handle, before: beforeTok, after: afterTok})
+		freshSet[i] = true
+		if deltaOK {
+			deltaApplied = true
+		}
+		if len(lockedRoutes) == 0 && block.kind == "tool_result" {
+			deltaIdx.addBlock(marked, origDigest)
+		}
+	}
+
+	// Pass 2: TTL-aware aged tool_result epoch compaction (epoch.go).
+	// Runs strictly on frozen aged tool_result blocks (never active tail, never
+	// human prompts, never blocks newly compressed in fresh) and commits the new
+	// frozen epoch only after splice() proves valid JSON.
+	if s.epoch != nil && allowNew && len(lockedRoutes) == 0 && s.prefixCache != nil {
+		candidates := make([]epochToolCandidate, 0, len(blocks))
+		for i, block := range blocks {
+			if block.kind != "tool_result" && block.kind != "tool_use_input" {
+				continue
+			}
+			wire := block.content
+			if len(replacements[i]) > 0 {
+				wire = replacements[i]
+			}
+			var cmdKey [32]byte
+			var hasCmd bool
+			if block.kind == "tool_result" {
+				cmdKey, hasCmd = agedReadOnlyCommandKey(block.content)
+			}
+			candidates = append(candidates, epochToolCandidate{
+				blockIdx:     i,
+				kind:         block.kind,
+				digest:       blockDigests[i],
+				cmdKey:       cmdKey,
+				hasCmdKey:    hasCmd,
+				isCode:       block.kind == "tool_result" && isEditSensitiveToolBody(block.content),
+				currentWire:  wire,
+				currentTok:   countBlockTokens(wire),
+				alreadyEpoch: blockEpochFrozen[i],
+			})
+		}
+		if trigger, drainEnd := s.epoch.shouldTriggerEpoch(epochEcon, epochTTLExpired, epochTurnCount, epochLastCompact, candidates); trigger {
+			latestDigestPos := make(map[[32]byte]int, len(candidates))
+			latestCmdPos := make(map[[32]byte]int)
+			for ci, c := range candidates {
+				latestDigestPos[c.digest] = ci
+				if c.hasCmdKey {
+					latestCmdPos[c.cmdKey] = ci
 				}
 			}
-			keepRaw(i, cacheScope)
-			continue
+			epochScorer, _ := s.compressor.(EpochLineScorer)
+			epochQuery := richQuery
+			if epochQuery == "" {
+				epochQuery = query
+			}
+			type plannedEpoch struct {
+				blockIdx  int
+				digest    [32]byte
+				out       []byte
+				handle    string
+				beforeTok int
+				afterTok  int
+			}
+			var planned []plannedEpoch
+			epochSavedTok := 0
+			for ci := 0; ci < drainEnd; ci++ {
+				c := candidates[ci]
+				if c.alreadyEpoch || c.currentTok <= epochMinShortBlockTokens || freshSet[c.blockIdx] {
+					continue
+				}
+				handle := ccrHandleOf(c.currentWire)
+				if handle == "" {
+					h, err := s.compressor.StoreOriginal(blocks[c.blockIdx].content)
+					if err != nil || h == "" {
+						continue
+					}
+					handle = h
+				}
+				var (
+					out    []byte
+					newTok int
+					ok     bool
+				)
+				if c.kind == "tool_use_input" {
+					out, newTok, ok = compactAgedToolUseInput(blocks[c.blockIdx].content, handle)
+				} else {
+					superseded := latestDigestPos[c.digest] > ci || (c.hasCmdKey && latestCmdPos[c.cmdKey] > ci)
+					out, newTok, ok = compactAgedToolBlock(blocks[c.blockIdx].content, c.currentWire, epochQuery, superseded, c.isCode, handle, epochScorer)
+				}
+				if !ok || newTok >= c.currentTok {
+					continue
+				}
+				planned = append(planned, plannedEpoch{
+					blockIdx:  c.blockIdx,
+					digest:    c.digest,
+					out:       out,
+					handle:    handle,
+					beforeTok: c.currentTok,
+					afterTok:  newTok,
+				})
+				epochSavedTok += c.currentTok - newTok
+			}
+			minSave := epochEcon.minSaveHot
+			if epochTTLExpired {
+				minSave = epochEcon.minSaveTTL
+			}
+			if epochSavedTok >= minSave && len(planned) > 0 {
+				epochPending = make(map[[32]byte]compactedEpochEntry, len(planned))
+				for _, p := range planned {
+					use(p.blockIdx, p.out, p.handle)
+					before += p.beforeTok
+					after += p.afterTok
+					epochPending[p.digest] = compactedEpochEntry{replacement: p.out, handle: p.handle}
+				}
+				epochApplied = true
+			}
 		}
-		replacements[i] = appendCCRMarker(out, handle)
-		fresh = append(fresh, freshBlock{i: i, scope: cacheScope, handle: handle, before: tb, after: ta})
 	}
+
 	if len(handles) == 0 && len(fresh) == 0 {
 		return nil // nothing rewritten — pass through, claim nothing.
 	}
@@ -1803,6 +2255,9 @@ func (s *Server) rewriteRequest(
 	if len(handles) == 0 || bytes.Equal(newBody, body) {
 		return nil
 	}
+	if epochApplied && len(epochPending) > 0 {
+		s.epoch.commitEpoch(epochConvKey, epochTurnCount, epochPending)
+	}
 	transform.Body = newBody
 	if len(lockedRoutes) > 0 {
 		appliedTransformIDs := make([]string, 0, len(lockedRoutes))
@@ -1814,6 +2269,15 @@ func (s *Server) rewriteRequest(
 		transform.OptimizerIDs = append(transform.OptimizerIDs, appliedTransformIDs...)
 	} else {
 		transform.OptimizerIDs = append(transform.OptimizerIDs, compressionOptimizerID)
+		if dedupApplied {
+			transform.OptimizerIDs = append(transform.OptimizerIDs, dedupOptimizerID)
+		}
+		if deltaApplied {
+			transform.OptimizerIDs = append(transform.OptimizerIDs, crossTurnDeltaOptimizerID)
+		}
+		if epochApplied {
+			transform.OptimizerIDs = append(transform.OptimizerIDs, epochCompactOptimizerID)
+		}
 	}
 	handleList := joinRecoveryHandles(handles)
 	// A substitution-only turn rewrote bytes but earned no NEW reduction, so its
@@ -1823,7 +2287,14 @@ func (s *Server) rewriteRequest(
 	if before > after {
 		ratio = float64(before-after) / float64(before)
 	}
-	return &compressionOutcome{handle: handleList, handles: handles, before: before, after: after, ratio: ratio}
+	return &compressionOutcome{
+		handle:         handleList,
+		handles:        handles,
+		before:         before,
+		after:          after,
+		ratio:          ratio,
+		epochCompacted: epochApplied,
+	}
 }
 
 // recoveryHandleListMax bounds the comma-joined handle list one telemetry row
@@ -2357,6 +2828,9 @@ func (s *Server) streamResponse(w http.ResponseWriter, r *http.Request, src io.R
 		}
 		if r.Context().Err() != nil {
 			return counter, "cave_client_canceled"
+		}
+		if s.httpClient != nil && isDeadUpstreamConnError(err) {
+			s.httpClient.CloseIdleConnections()
 		}
 		return counter, "cave_upstream_body_read_failed"
 	}

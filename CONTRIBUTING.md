@@ -3,7 +3,7 @@
 Thanks for helping make the cave bigger. PRs are welcome: new compressors,
 integrations, agent recipes, bug fixes, docs.
 
-A new content-type compressor can add support for CSV, HTML, SQL dumps, notebook
+A new content-type compressor can add support for SQL dumps, notebook
 output, or OpenAPI specs. Each one makes Caveman
 useful to a whole new slice of payloads. Start from an existing one under
 `engine/` and copy its shape.
@@ -38,11 +38,15 @@ authorship and DCO sign-off.
 
 ## Before you open a PR
 
+- Read [`AGENTS.md`](AGENTS.md) for the repository map, the rules that break
+  builds, and the test commands. A folder with its own `AGENTS.md` has local
+  rules too.
 - Build and test the package you touched (`go test ./...`, `pnpm test`, or
-  `pytest`, depending on the directory).
+  `pytest`, depending on the directory), then run
+  `python tests/verify_repo.py`.
 - Keep it byte-safe: compressors must round-trip or degrade gracefully. Never
   silently corrupt a payload. On any parse problem, pass the bytes through
   untouched.
 - Match the surrounding style. Small, focused PRs review fastest.
 
-Questions → open a discussion or ping us at **hello@caveman.so**.
+Questions → open a [GitHub Discussion](https://github.com/JuliusBrussee/caveman/discussions) or [issue](https://github.com/JuliusBrussee/caveman/issues).
